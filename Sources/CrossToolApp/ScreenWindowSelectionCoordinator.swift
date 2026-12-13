@@ -140,6 +140,15 @@ final class ScreenWindowSelectionCoordinator: NSObject, NSWindowDelegate {
         case single
         case multiple
 
+        var actionHint: String {
+            switch self {
+            case .single:
+                return "点击窗口任意位置开始录制"
+            case .multiple:
+                return "点击选择  ·  再次点击取消"
+            }
+        }
+
         var instruction: String {
             switch self {
             case .single:
@@ -271,6 +280,7 @@ final class ScreenWindowSelectionCoordinator: NSObject, NSWindowDelegate {
             ))
             view.screenFrame = screen.frame
             view.instruction = mode.instruction
+            view.actionHint = mode.actionHint
             view.highlighted = hoveredCandidate
             view.onPointerMoved = { [weak self] in self?.updateHover() }
             view.onClick = { [weak self] in self?.handleClick() }
@@ -460,6 +470,7 @@ private final class ScreenWindowSelectionView: NSView {
     var onCancel: (() -> Void)?
     var screenFrame = CGRect.zero
     var instruction = ""
+    var actionHint = ""
     var highlighted: ScreenWindowSelectionCandidate? {
         didSet {
             if highlighted != oldValue { needsDisplay = true }
@@ -538,11 +549,16 @@ private final class ScreenWindowSelectionView: NSView {
         bounds.fill()
 
         for candidate in selected {
-            drawWindow(candidate, lineWidth: 4, showsLabel: false)
+            drawWindow(candidate, lineWidth: 4, maskAlpha: 0.34, showsLabel: false)
         }
         if let highlighted {
             let isSelected = selected.contains { $0.windowID == highlighted.windowID }
-            drawWindow(highlighted, lineWidth: isSelected ? 4 : 2, showsLabel: true)
+            drawWindow(
+                highlighted,
+                lineWidth: isSelected ? 4 : 3,
+                maskAlpha: isSelected ? 0.34 : 0.24,
+                showsLabel: true
+            )
         }
         drawInstruction()
     }
@@ -550,6 +566,7 @@ private final class ScreenWindowSelectionView: NSView {
     private func drawWindow(
         _ candidate: ScreenWindowSelectionCandidate,
         lineWidth: CGFloat,
+        maskAlpha: CGFloat,
         showsLabel: Bool
     ) {
         let localRect = candidate.frameInScreen
@@ -559,8 +576,15 @@ private final class ScreenWindowSelectionView: NSView {
               let context = NSGraphicsContext.current?.cgContext else {
             return
         }
+        // Replace the dim layer with a tinted mask over the whole window. The
+        // mask must stay non-transparent: WindowServer passes clicks on fully
+        // transparent overlay pixels through to the app underneath, which
+        // left only the opaque label clickable.
         context.saveGState()
-        context.setBlendMode(.clear)
+        context.setBlendMode(.copy)
+        context.setFillColor(
+            NSColor.controlAccentColor.withAlphaComponent(maskAlpha).cgColor
+        )
         context.fill(visibleRect)
         context.restoreGState()
 
@@ -597,19 +621,56 @@ private final class ScreenWindowSelectionView: NSView {
 
     private func drawLabel(for candidate: ScreenWindowSelectionCandidate, in rect: CGRect) {
         let dimensions = "\(Int(candidate.frameInScreen.width.rounded())) × \(Int(candidate.frameInScreen.height.rounded())) pt"
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: NSColor.white,
-            .backgroundColor: NSColor.black.withAlphaComponent(0.72)
-        ]
-        let text = NSAttributedString(
-            string: " \(candidate.label)  ·  \(dimensions) ",
-            attributes: attributes
+        let hint = NSAttributedString(
+            string: actionHint,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 20, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
         )
-        let size = text.size()
-        text.draw(at: CGPoint(
-            x: min(max(rect.midX - size.width / 2, bounds.minX + 8), bounds.maxX - size.width - 8),
-            y: min(max(rect.midY - size.height / 2, bounds.minY + 8), bounds.maxY - size.height - 8)
-        ))
+        let detail = NSAttributedString(
+            string: "\(candidate.label)  ·  \(dimensions)",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.82)
+            ]
+        )
+        let hintSize = hint.size()
+        let detailSize = detail.size()
+        let spacing: CGFloat = 6
+        let padding = CGSize(width: 20, height: 14)
+        let maximumWidth = max(rect.width - 24, 120)
+        let contentWidth = min(max(hintSize.width, detailSize.width), maximumWidth)
+        let badgeSize = CGSize(
+            width: contentWidth + padding.width * 2,
+            height: hintSize.height + spacing + detailSize.height + padding.height * 2
+        )
+        let badgeOrigin = CGPoint(
+            x: min(max(rect.midX - badgeSize.width / 2, bounds.minX + 8), bounds.maxX - badgeSize.width - 8),
+            y: min(max(rect.midY - badgeSize.height / 2, bounds.minY + 8), bounds.maxY - badgeSize.height - 8)
+        )
+        let badgeRect = CGRect(origin: badgeOrigin, size: badgeSize)
+        NSColor.black.withAlphaComponent(0.66).setFill()
+        NSBezierPath(roundedRect: badgeRect, xRadius: 12, yRadius: 12).fill()
+
+        let textOptions: NSString.DrawingOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
+        detail.draw(
+            with: CGRect(
+                x: badgeRect.minX + padding.width + max(0, (contentWidth - detailSize.width) / 2),
+                y: badgeRect.minY + padding.height,
+                width: min(detailSize.width, contentWidth),
+                height: detailSize.height
+            ),
+            options: textOptions
+        )
+        hint.draw(
+            with: CGRect(
+                x: badgeRect.minX + padding.width + max(0, (contentWidth - hintSize.width) / 2),
+                y: badgeRect.minY + padding.height + detailSize.height + spacing,
+                width: min(hintSize.width, contentWidth),
+                height: hintSize.height
+            ),
+            options: textOptions
+        )
     }
 }
