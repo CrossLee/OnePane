@@ -260,7 +260,7 @@ final class ScreenRecordingFeatureModel: ObservableObject {
             statusMessage = "请拖拽框选要录制的固定区域"
         case .window:
             state = .choosingSource
-            statusMessage = "请在系统选择器中选择要录制的窗口"
+            statusMessage = "请点击要录制的窗口"
         }
         let options = ScreenRecordingOptions(
             capturesSystemAudio: capturesSystemAudio,
@@ -308,11 +308,17 @@ final class ScreenRecordingFeatureModel: ObservableObject {
                     // selected application underneath the hidden windows.
                     NSApp.deactivate()
                 case .window:
+                    // Hide OnePaw so it cannot cover the windows offered by
+                    // the selection overlay; restored on a terminal state.
+                    let hiddenWindows = TemporarilyHiddenAppWindows()
+                    self.activeRegionHiddenWindows = hiddenWindows
+                    try await Task.sleep(for: .milliseconds(120))
                     try await self.service.start(
                         target: .window,
                         destinationURL: draftURL,
                         options: options
                     )
+                    hiddenWindows.restorePinnedScreenshotWindows()
                 }
                 guard self.activeOperationID == operationID else { return }
                 if self.cancellationInProgress {
@@ -549,9 +555,14 @@ final class ScreenRecordingFeatureModel: ObservableObject {
             if !isBusy { state = .idle }
         case .choosingContent:
             state = .choosingSource
-            statusMessage = activeSource == .region
-                ? "请拖拽框选要录制的固定区域"
-                : "请在系统选择器中选择要录制的内容"
+            switch activeSource {
+            case .region:
+                statusMessage = "请拖拽框选要录制的固定区域"
+            case .window:
+                statusMessage = "请点击要录制的窗口"
+            default:
+                statusMessage = "请在系统选择器中选择要录制的内容"
+            }
         case .preparingCapture:
             state = .starting
             statusMessage = "正在启动录屏…"

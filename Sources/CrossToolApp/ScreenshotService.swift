@@ -204,13 +204,45 @@ final class ScreenshotService: @unchecked Sendable {
 
     @MainActor
     private func captureMultipleWindows() async throws -> URL {
+        // OnePaw's own window selector replaces SCContentSharingPicker, which
+        // stops delivering selections after this process has also taken an
+        // ordinary ScreenCaptureKit screenshot.
+        let hiddenWindows = TemporarilyHiddenAppWindows()
+        defer { hiddenWindows.restore() }
+
         do {
-            let filter = try await ScreenCaptureContentPicker.shared.selectContent(.multipleWindows)
-            let image = try await ScreenCaptureKitScreenshotBackend.captureImage(using: filter)
-            return try writeAdvancedCapture(image, label: "多窗口截图")
-        } catch ScreenCaptureKitBackendError.pickerCancelled {
+            try await Task.sleep(for: .milliseconds(120))
+            let selection = try await ScreenWindowSelectionCoordinator.shared
+                .selectMultipleWindows()
+            let image = try await ScreenCaptureKitScreenshotBackend.captureImage(
+                using: selection.filter
+            )
+            let scale = CGFloat(selection.filter.pointPixelScale)
+            let cropped = Self.crop(image, toPoints: selection.cropRect, scale: scale)
+            return try writeAdvancedCapture(cropped, label: "多窗口截图")
+        } catch ScreenWindowSelectionError.cancelled {
+            throw ScreenshotServiceError.cancelled
+        } catch is CancellationError {
             throw ScreenshotServiceError.cancelled
         }
+    }
+
+    /// Crops a display capture to a display-local, top-left point rectangle.
+    /// Falls back to the full image when the rectangle cannot be applied.
+    static func crop(_ image: CGImage, toPoints rect: CGRect, scale: CGFloat) -> CGImage {
+        guard scale.isFinite, scale > 0 else { return image }
+        let imageBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let pixelRect = CGRect(
+            x: (rect.minX * scale).rounded(.down),
+            y: (rect.minY * scale).rounded(.down),
+            width: (rect.width * scale).rounded(.up),
+            height: (rect.height * scale).rounded(.up)
+        ).intersection(imageBounds)
+        guard !pixelRect.isNull, pixelRect.width >= 1, pixelRect.height >= 1,
+              pixelRect != imageBounds else {
+            return image
+        }
+        return image.cropping(to: pixelRect) ?? image
     }
 
     @MainActor

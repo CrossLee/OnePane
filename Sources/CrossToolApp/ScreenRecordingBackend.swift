@@ -5,7 +5,8 @@ import Foundation
 @preconcurrency import ScreenCaptureKit
 
 /// The two content kinds supported by OnePaw's macOS 14 recording backend.
-/// The system sharing picker is presented before capture begins.
+/// Windows are chosen with OnePaw's own overlay; displays use the system
+/// sharing picker. Selection happens before capture begins.
 enum ScreenRecordingCaptureTarget: Sendable {
     case display
     case window
@@ -184,9 +185,19 @@ final class ScreenRecordingService {
 
         do {
             let selectionTask = Task { @MainActor in
-                try await ScreenCaptureContentPicker.shared.selectContent(
-                    target.pickerMode
-                )
+                switch target {
+                case .window:
+                    // The system sharing picker silently stops delivering
+                    // selections once this process has also used
+                    // SCShareableContent/SCScreenshotManager, so windows are
+                    // chosen with OnePaw's own overlay instead.
+                    return try await ScreenWindowSelectionCoordinator.shared
+                        .selectWindowFilter()
+                case .display:
+                    return try await ScreenCaptureContentPicker.shared.selectContent(
+                        target.pickerMode
+                    )
+                }
             }
             pendingSelectionTask = selectionTask
             let filter = try await valueOfCancellableTask(selectionTask)
@@ -211,6 +222,11 @@ final class ScreenRecordingService {
             setState(.cancelled)
             throw ScreenRecordingBackendError.cancelled
         } catch ScreenCaptureKitBackendError.pickerCancelled {
+            clearPendingStart(ifMatching: startID)
+            try? FileManager.default.removeItem(at: outputURL)
+            setState(.cancelled)
+            throw ScreenRecordingBackendError.cancelled
+        } catch ScreenWindowSelectionError.cancelled {
             clearPendingStart(ifMatching: startID)
             try? FileManager.default.removeItem(at: outputURL)
             setState(.cancelled)
