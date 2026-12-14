@@ -92,7 +92,7 @@ extension GlobalShortcutCommand {
         case .screenshotMultiWindow: return .multiWindow
         case .screenshotScrolling: return .scrolling
         case .recordCurrentDisplay, .recordRegion, .recordWindow, .stopRecording,
-             .pickColor, .translateText, .formatClipboardJSON, .showMainWindow,
+             .togglePauseRecording, .pickColor, .translateText, .formatClipboardJSON, .showMainWindow,
              .toggleFlashBar:
             return nil
         }
@@ -105,6 +105,7 @@ extension GlobalShortcutCommand {
         case .recordRegion: return "录制选定区域"
         case .recordWindow: return "录制窗口"
         case .stopRecording: return "停止录屏"
+        case .togglePauseRecording: return "暂停/继续录屏"
         case .pickColor: return "提取颜色"
         case .translateText: return "选中文字并翻译"
         case .formatClipboardJSON: return "格式化剪贴板 JSON"
@@ -124,6 +125,7 @@ extension GlobalShortcutCommand {
         case .recordRegion: return "viewfinder"
         case .recordWindow: return "macwindow"
         case .stopRecording: return "stop.circle.fill"
+        case .togglePauseRecording: return "pause.circle.fill"
         case .pickColor: return "eyedropper"
         case .translateText: return "bubble.left.and.bubble.right"
         case .formatClipboardJSON: return "curlybraces.square"

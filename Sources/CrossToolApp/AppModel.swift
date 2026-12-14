@@ -407,6 +407,8 @@ final class AppModel: ObservableObject {
             toggleRecordingFromShortcut(.window)
         case .stopRecording:
             stopRecordingFromShortcut()
+        case .togglePauseRecording:
+            togglePauseRecordingFromShortcut()
         case .pickColor:
             sampleAndCopyColor()
         case .translateText:
@@ -679,6 +681,15 @@ final class AppModel: ObservableObject {
         case .noActiveRecording:
             notice = "当前没有正在录制的内容"
         }
+    }
+
+    private func togglePauseRecordingFromShortcut() {
+        guard screenRecording.state == .recording else {
+            notice = "当前没有正在录制的内容"
+            return
+        }
+        togglePauseRecording()
+        notice = screenRecording.isPaused ? "已暂停录屏" : "已继续录屏"
     }
 
     private func recordingShortcutConflictMessage(requested: ScreenRecordingSource) -> String {
@@ -970,6 +981,10 @@ final class AppModel: ObservableObject {
 
     func stopRecording() {
         screenRecording.stop()
+    }
+
+    func togglePauseRecording() {
+        screenRecording.togglePause()
     }
 
     func cancelRecording() {

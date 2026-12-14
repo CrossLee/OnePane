@@ -15,6 +15,7 @@ import Testing
         .recordRegion: ("recording.region", 102),
         .recordWindow: ("recording.window", 103),
         .stopRecording: ("recording.stop", 104),
+        .togglePauseRecording: ("recording.togglePause", 105),
         .pickColor: ("color.pick", 201),
         .translateText: ("translation.text", 301),
         .formatClipboardJSON: ("developer.jsonFormatClipboard", 401),

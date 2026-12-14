@@ -1074,13 +1074,22 @@ private struct CaptureAndRecordingWorkspace: View {
     private var activeRecordingCard: some View {
         HStack(spacing: 12) {
             Circle()
-                .fill(model.screenRecording.isRecording ? OnePaneTheme.danger : OnePaneTheme.amber)
+                .fill(model.screenRecording.isRecording && !model.screenRecording.isPaused ? OnePaneTheme.danger : OnePaneTheme.amber)
                 .frame(width: 9, height: 9)
-            Text(model.screenRecording.isRecording ? "正在录屏 \(model.screenRecording.elapsedText)" : (model.screenRecording.statusMessage ?? "正在准备录屏…"))
+            Text(model.screenRecording.isRecording
+                 ? "\(model.screenRecording.isPaused ? "录屏已暂停" : "正在录屏") \(model.screenRecording.elapsedText)"
+                 : (model.screenRecording.statusMessage ?? "正在准备录屏…"))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(OnePaneTheme.ink1)
             Spacer()
             if model.screenRecording.isRecording {
+                WarmActionButton(
+                    title: model.screenRecording.isPaused ? "继续录制" : "暂停",
+                    systemImage: model.screenRecording.isPaused ? "play.fill" : "pause.fill",
+                    role: .secondary
+                ) {
+                    model.togglePauseRecording()
+                }
                 WarmActionButton(title: "停止并保存", systemImage: "stop.fill", role: .destructive) {
                     model.stopRecording()
                 }

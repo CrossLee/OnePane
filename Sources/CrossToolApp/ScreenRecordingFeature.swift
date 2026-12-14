@@ -55,7 +55,7 @@ extension GlobalShortcutCommand {
         case .recordCurrentDisplay: return .currentDisplay
         case .recordRegion: return .region
         case .recordWindow: return .window
-        case .stopRecording, .screenshotRegion, .screenshotWindow, .screenshotScreen,
+        case .stopRecording, .togglePauseRecording, .screenshotRegion, .screenshotWindow, .screenshotScreen,
              .screenshotDelayed, .screenshotFramed, .screenshotMultiWindow,
              .screenshotScrolling, .pickColor, .translateText,
              .formatClipboardJSON, .showMainWindow, .toggleFlashBar:
@@ -73,6 +73,35 @@ enum ScreenRecordingFeatureState: Equatable {
     case completed(URL)
     case cancelled
     case failed(String)
+}
+
+/// Wall-clock recording duration that stands still while paused.
+struct RecordingElapsedClock: Equatable {
+    private let startedAt: Date
+    private var pausedAt: Date?
+    private var accumulatedPause: TimeInterval = 0
+
+    init(startedAt: Date) {
+        self.startedAt = startedAt
+    }
+
+    var isPaused: Bool { pausedAt != nil }
+
+    mutating func pause(at date: Date) {
+        guard pausedAt == nil else { return }
+        pausedAt = date
+    }
+
+    mutating func resume(at date: Date) {
+        guard let pausedAt else { return }
+        accumulatedPause += max(0, date.timeIntervalSince(pausedAt))
+        self.pausedAt = nil
+    }
+
+    func elapsed(at date: Date) -> TimeInterval {
+        let end = pausedAt ?? date
+        return max(0, end.timeIntervalSince(startedAt) - accumulatedPause)
+    }
 }
 
 enum RecordingCompletionDirectoryOpenResult: Equatable {
@@ -138,6 +167,7 @@ final class ScreenRecordingFeatureModel: ObservableObject {
     @Published var showsCursor = true
     @Published private(set) var state: ScreenRecordingFeatureState = .idle
     @Published private(set) var elapsed: TimeInterval = 0
+    @Published private(set) var isPaused = false
     @Published private(set) var latestRecording: URL?
     @Published private(set) var latestFileSizeBytes: Int64?
     @Published private(set) var statusMessage: String?
@@ -154,7 +184,7 @@ final class ScreenRecordingFeatureModel: ObservableObject {
     private var startTask: Task<Void, Never>?
     private var stopTask: Task<Bool, Never>?
     private var elapsedTask: Task<Void, Never>?
-    private var recordingStartedAt: Date?
+    private var elapsedClock: RecordingElapsedClock?
     private var isFinalizing = false
     private var activeOperationID: UUID?
     private var activeRegionHiddenWindows: TemporarilyHiddenAppWindows?
@@ -367,6 +397,46 @@ final class ScreenRecordingFeatureModel: ObservableObject {
         _ = beginStopIfNeeded()
     }
 
+    /// Pauses or resumes the active recording. Paused time is cut from the
+    /// saved file and does not count toward the elapsed time.
+    func togglePause() {
+        if isPaused {
+            resume()
+        } else {
+            pause()
+        }
+    }
+
+    func pause() {
+        guard state == .recording, !isPaused else { return }
+        do {
+            try service.pause()
+        } catch {
+            return
+        }
+        let now = Date()
+        elapsedClock?.pause(at: now)
+        elapsed = elapsedClock?.elapsed(at: now) ?? elapsed
+        isPaused = true
+        statusMessage = "已暂停录制，暂停期间的画面和声音不会被保存"
+    }
+
+    func resume() {
+        guard state == .recording, isPaused else { return }
+        do {
+            try service.resume()
+        } catch {
+            return
+        }
+        elapsedClock?.resume(at: Date())
+        isPaused = false
+        statusMessage = recordingStatusMessage
+    }
+
+    private var recordingStatusMessage: String {
+        capturesSystemAudio ? "正在录制屏幕和系统声音" : "正在录制屏幕"
+    }
+
     func cancel() {
         guard isBusy else { return }
         Task { @MainActor [weak self] in
@@ -568,11 +638,10 @@ final class ScreenRecordingFeatureModel: ObservableObject {
             statusMessage = "正在启动录屏…"
         case .recording:
             state = .recording
-            recordingStartedAt = Date()
+            elapsedClock = RecordingElapsedClock(startedAt: Date())
+            isPaused = false
             elapsed = 0
-            statusMessage = capturesSystemAudio
-                ? "正在录制屏幕和系统声音"
-                : "正在录制屏幕"
+            statusMessage = recordingStatusMessage
             startElapsedTimer()
         case .stopping:
             state = .stopping
@@ -750,21 +819,22 @@ final class ScreenRecordingFeatureModel: ObservableObject {
         elapsedTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self, let startedAt = self.recordingStartedAt else {
+                guard !Task.isCancelled, let self, let clock = self.elapsedClock else {
                     continue
                 }
-                self.elapsed = max(0, Date().timeIntervalSince(startedAt))
+                self.elapsed = clock.elapsed(at: Date())
             }
         }
     }
 
     private func stopElapsedTimer(updateOneLastTime: Bool = false) {
-        if updateOneLastTime, let recordingStartedAt {
-            elapsed = max(elapsed, Date().timeIntervalSince(recordingStartedAt))
+        if updateOneLastTime, let elapsedClock {
+            elapsed = max(elapsed, elapsedClock.elapsed(at: Date()))
         }
         elapsedTask?.cancel()
         elapsedTask = nil
-        recordingStartedAt = nil
+        elapsedClock = nil
+        isPaused = false
     }
 
     private static func displayIDUnderMouse() throws -> CGDirectDisplayID {
@@ -878,7 +948,7 @@ struct ScreenRecordingPage: View {
     private var activeRecordingCard: some View {
         HStack(spacing: 14) {
             Circle()
-                .fill(model.isRecording ? OnePaneTheme.danger : OnePaneTheme.amber)
+                .fill(model.isRecording && !model.isPaused ? OnePaneTheme.danger : OnePaneTheme.amber)
                 .frame(width: 10, height: 10)
             VStack(alignment: .leading, spacing: 3) {
                 Text(activeTitle)
@@ -892,7 +962,14 @@ struct ScreenRecordingPage: View {
             if model.isRecording {
                 Text(model.elapsedText)
                     .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(OnePaneTheme.ink1)
+                    .foregroundStyle(model.isPaused ? OnePaneTheme.amber : OnePaneTheme.ink1)
+                WarmActionButton(
+                    title: pauseButtonTitle,
+                    systemImage: model.isPaused ? "play.fill" : "pause.fill",
+                    role: .secondary
+                ) {
+                    model.togglePause()
+                }
                 WarmActionButton(
                     title: activeStopShortcutLabel.map { "停止 (\($0))" } ?? "停止录屏",
                     systemImage: "stop.fill",
@@ -991,10 +1068,18 @@ struct ScreenRecordingPage: View {
         switch model.state {
         case .choosingSource: return "正在选择录制内容"
         case .starting: return "正在准备录屏"
-        case .recording: return "正在录屏"
+        case .recording: return model.isPaused ? "录屏已暂停" : "正在录屏"
         case .stopping: return "正在保存录屏"
         case .idle, .completed, .cancelled, .failed: return "录屏"
         }
+    }
+
+    private var pauseButtonTitle: String {
+        let title = model.isPaused ? "继续录制" : "暂停"
+        guard let shortcut = appModel.configuredShortcutLabel(for: .togglePauseRecording) else {
+            return title
+        }
+        return "\(title) (\(shortcut))"
     }
 
     private var activeStopShortcutLabel: String? {

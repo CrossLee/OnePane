@@ -122,6 +122,70 @@ enum ScreenRecordingBackendError: LocalizedError {
     }
 }
 
+/// Tracks recording pauses on the capture clock and maps captured sample
+/// times onto the output timeline with every paused interval removed.
+///
+/// ScreenCaptureKit stamps samples with host time. A sample stamped inside a
+/// pause is dropped even if it is delivered after `resume`, and one stamped
+/// before the pause is kept even if it arrives late, so the cut is exact.
+struct ScreenRecordingPauseTimeline: Equatable {
+    struct Interval: Equatable {
+        let start: CMTime
+        let end: CMTime
+    }
+
+    private(set) var closedIntervals: [Interval] = []
+    private(set) var openPauseStart: CMTime?
+
+    var isPaused: Bool { openPauseStart != nil }
+
+    mutating func pause(at time: CMTime) {
+        guard openPauseStart == nil, time.isValid else { return }
+        openPauseStart = time
+    }
+
+    mutating func resume(at time: CMTime) {
+        guard let start = openPauseStart, time.isValid else { return }
+        openPauseStart = nil
+        guard CMTimeCompare(time, start) > 0 else { return }
+        closedIntervals.append(Interval(start: start, end: time))
+    }
+
+    /// The output time for a sample captured at `time`, or nil when the
+    /// sample falls inside a pause and must be dropped.
+    func outputTime(for time: CMTime) -> CMTime? {
+        guard time.isValid else { return nil }
+        if let openPauseStart, CMTimeCompare(time, openPauseStart) >= 0 {
+            return nil
+        }
+        var offset = CMTime.zero
+        for interval in closedIntervals {
+            if CMTimeCompare(time, interval.end) >= 0 {
+                offset = CMTimeAdd(offset, CMTimeSubtract(interval.end, interval.start))
+            } else if CMTimeCompare(time, interval.start) >= 0 {
+                return nil
+            }
+        }
+        return CMTimeSubtract(time, offset)
+    }
+
+    /// Total paused time up to `now`, including a pause still in progress.
+    func pausedDuration(at now: CMTime) -> CMTime {
+        var total = closedIntervals.reduce(CMTime.zero) {
+            CMTimeAdd($0, CMTimeSubtract($1.end, $1.start))
+        }
+        if let openPauseStart, CMTimeCompare(now, openPauseStart) > 0 {
+            total = CMTimeAdd(total, CMTimeSubtract(now, openPauseStart))
+        }
+        return total
+    }
+}
+
+/// The clock ScreenCaptureKit uses for sample presentation timestamps.
+func screenRecordingCaptureClockNow() -> CMTime {
+    CMClockGetTime(CMClockGetHostTimeClock())
+}
+
 /// Waits for an independently retained task while forwarding cancellation.
 /// Keeping the cancellation handler outside the service method's scope lets
 /// Swift 6 verify the task parameter independently from the actor-owned stored
@@ -413,6 +477,23 @@ final class ScreenRecordingService {
         }
     }
 
+    /// Pauses an active recording: samples captured from now on are dropped
+    /// until `resume()`, and the gap is removed from the output file.
+    func pause() throws {
+        guard state == .recording, let pipeline = activePipeline else {
+            throw ScreenRecordingBackendError.notRecording
+        }
+        pipeline.pause(at: screenRecordingCaptureClockNow())
+    }
+
+    /// Resumes a paused recording. Calling it while not paused is harmless.
+    func resume() throws {
+        guard state == .recording, let pipeline = activePipeline else {
+            throw ScreenRecordingBackendError.notRecording
+        }
+        pipeline.resume(at: screenRecordingCaptureClockNow())
+    }
+
     /// Stops capture without producing a file. Safe to call more than once.
     func cancel() async {
         guard state != .stopping else { return }
@@ -688,6 +769,14 @@ private final class ScreenRecordingPipeline: NSObject, @unchecked Sendable,
         }
     }
 
+    func pause(at time: CMTime) {
+        sampleWriter.pause(at: time)
+    }
+
+    func resume(at time: CMTime) {
+        sampleWriter.resume(at: time)
+    }
+
     func finishWriting() async throws -> URL {
         try await sampleWriter.finishWriting()
     }
@@ -898,8 +987,8 @@ private final class ScreenRecordingSampleWriter: NSObject, @unchecked Sendable,
 
     // These properties are confined to `sampleQueue`.
     private var sessionStartTime: CMTime?
-    private var sessionStartUptime: TimeInterval?
     private var lastVideoPresentationTime: CMTime?
+    private var pauseTimeline = ScreenRecordingPauseTimeline()
     private var monitoringStartUptime: TimeInterval?
     private var safetyTimer: DispatchSourceTimer?
     private var hasReportedTermination = false
@@ -1018,8 +1107,22 @@ private final class ScreenRecordingSampleWriter: NSObject, @unchecked Sendable,
         }
     }
 
+    func pause(at time: CMTime) {
+        sampleQueue.async { [self] in
+            guard !isFinishing else { return }
+            pauseTimeline.pause(at: time)
+        }
+    }
+
+    func resume(at time: CMTime) {
+        sampleQueue.async { [self] in
+            guard !isFinishing else { return }
+            pauseTimeline.resume(at: time)
+        }
+    }
+
     func finishWriting() async throws -> URL {
-        let stopUptime = ProcessInfo.processInfo.systemUptime
+        let stopTime = screenRecordingCaptureClockNow()
         return try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<URL, any Error>) in
             sampleQueue.async { [self] in
@@ -1032,8 +1135,7 @@ private final class ScreenRecordingSampleWriter: NSObject, @unchecked Sendable,
                 isFinishing = true
                 stopSafetyMonitoring()
 
-                guard let sessionStartTime,
-                      let sessionStartUptime else {
+                guard let sessionStartTime else {
                     writer.cancelWriting()
                     try? FileManager.default.removeItem(at: outputURL)
                     continuation.resume(
@@ -1046,12 +1148,17 @@ private final class ScreenRecordingSampleWriter: NSObject, @unchecked Sendable,
                 // content is unchanged. Those frames have no new IOSurface and
                 // must not be appended. Explicitly ending the writer session at
                 // the user's stop time preserves the full wall-clock duration,
-                // including a completely static tail.
-                let elapsed = max(0, stopUptime - sessionStartUptime)
-                let wallClockEndTime = CMTimeAdd(
-                    sessionStartTime,
-                    CMTime(seconds: elapsed, preferredTimescale: 60_000)
+                // including a completely static tail. Paused time, including
+                // a pause still open at stop, is removed from that duration.
+                pauseTimeline.resume(at: stopTime)
+                let outputStopTime = CMTimeSubtract(
+                    stopTime,
+                    pauseTimeline.pausedDuration(at: stopTime)
                 )
+                let wallClockEndTime = CMTimeCompare(
+                    outputStopTime,
+                    sessionStartTime
+                ) >= 0 ? outputStopTime : sessionStartTime
                 let lastFrameEndTime = lastVideoPresentationTime.map {
                     CMTimeAdd($0, frameDuration)
                 } ?? wallClockEndTime
@@ -1096,8 +1203,14 @@ private final class ScreenRecordingSampleWriter: NSObject, @unchecked Sendable,
             return
         }
 
-        let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard presentationTime.isValid else { return }
+        let capturedTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard let presentationTime = pauseTimeline.outputTime(for: capturedTime) else {
+            return
+        }
+        if let lastVideoPresentationTime,
+           CMTimeCompare(presentationTime, lastVideoPresentationTime) <= 0 {
+            return
+        }
 
         if sessionStartTime == nil {
             guard writer.startWriting() else {
@@ -1106,15 +1219,20 @@ private final class ScreenRecordingSampleWriter: NSObject, @unchecked Sendable,
             }
             writer.startSession(atSourceTime: presentationTime)
             sessionStartTime = presentationTime
-            sessionStartUptime = ProcessInfo.processInfo.systemUptime
         }
 
         guard writer.status == .writing else {
             reportWriterFailureIfNeeded()
             return
         }
-        guard videoInput.isReadyForMoreMediaData else { return }
-        if !videoInput.append(sampleBuffer) {
+        guard videoInput.isReadyForMoreMediaData,
+              let outputBuffer = Self.sampleBuffer(
+                  sampleBuffer,
+                  shiftedBy: CMTimeSubtract(capturedTime, presentationTime)
+              ) else {
+            return
+        }
+        if !videoInput.append(outputBuffer) {
             reportWriterFailureIfNeeded()
         } else {
             lastVideoPresentationTime = presentationTime
@@ -1128,15 +1246,76 @@ private final class ScreenRecordingSampleWriter: NSObject, @unchecked Sendable,
             return
         }
 
-        let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard presentationTime.isValid,
+        let capturedTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard let presentationTime = pauseTimeline.outputTime(for: capturedTime),
               CMTimeCompare(presentationTime, sessionStartTime) >= 0,
-              audioInput.isReadyForMoreMediaData else {
+              audioInput.isReadyForMoreMediaData,
+              let outputBuffer = Self.sampleBuffer(
+                  sampleBuffer,
+                  shiftedBy: CMTimeSubtract(capturedTime, presentationTime)
+              ) else {
             return
         }
-        if !audioInput.append(sampleBuffer) {
+        if !audioInput.append(outputBuffer) {
             reportWriterFailureIfNeeded()
         }
+    }
+
+    /// Returns `sampleBuffer` with every timestamp moved earlier by `offset`,
+    /// or the original buffer when there is nothing to shift.
+    private static func sampleBuffer(
+        _ sampleBuffer: CMSampleBuffer,
+        shiftedBy offset: CMTime
+    ) -> CMSampleBuffer? {
+        guard CMTimeCompare(offset, .zero) != 0 else { return sampleBuffer }
+
+        var entryCount: CMItemCount = 0
+        guard CMSampleBufferGetSampleTimingInfoArray(
+            sampleBuffer,
+            entryCount: 0,
+            arrayToFill: nil,
+            entriesNeededOut: &entryCount
+        ) == noErr, entryCount > 0 else {
+            return nil
+        }
+        var timings = [CMSampleTimingInfo](
+            repeating: CMSampleTimingInfo(),
+            count: entryCount
+        )
+        guard CMSampleBufferGetSampleTimingInfoArray(
+            sampleBuffer,
+            entryCount: entryCount,
+            arrayToFill: &timings,
+            entriesNeededOut: &entryCount
+        ) == noErr else {
+            return nil
+        }
+        for index in timings.indices {
+            if timings[index].presentationTimeStamp.isValid {
+                timings[index].presentationTimeStamp = CMTimeSubtract(
+                    timings[index].presentationTimeStamp,
+                    offset
+                )
+            }
+            if timings[index].decodeTimeStamp.isValid {
+                timings[index].decodeTimeStamp = CMTimeSubtract(
+                    timings[index].decodeTimeStamp,
+                    offset
+                )
+            }
+        }
+
+        var shifted: CMSampleBuffer?
+        guard CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: sampleBuffer,
+            sampleTimingEntryCount: entryCount,
+            sampleTimingArray: &timings,
+            sampleBufferOut: &shifted
+        ) == noErr else {
+            return nil
+        }
+        return shifted
     }
 
     private func isCompleteScreenFrame(_ sampleBuffer: CMSampleBuffer) -> Bool {
@@ -1171,7 +1350,11 @@ private final class ScreenRecordingSampleWriter: NSObject, @unchecked Sendable,
             return
         }
 
+        let pausedSeconds = CMTimeGetSeconds(
+            pauseTimeline.pausedDuration(at: screenRecordingCaptureClockNow())
+        )
         let elapsed = ProcessInfo.processInfo.systemUptime - monitoringStartUptime
+            - (pausedSeconds.isFinite ? pausedSeconds : 0)
         let fileSize = ((try? FileManager.default.attributesOfItem(
             atPath: outputURL.path
         )[.size]) as? NSNumber)?.int64Value ?? 0

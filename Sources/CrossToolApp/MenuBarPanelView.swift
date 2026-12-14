@@ -204,7 +204,7 @@ private struct MenuBarPanelContentView: View {
     }
 
     private var statusSummaryText: String {
-        if recording.isRecording { return "录屏中" }
+        if recording.isRecording { return recording.isPaused ? "录屏已暂停" : "录屏中" }
         if model.isServerRunning { return "运行中" }
         return "待命"
     }
@@ -227,35 +227,53 @@ private struct MenuBarPanelContentView: View {
 
         return Group {
             if recording.isRecording {
-                Button {
-                    model.stopRecording()
-                } label: {
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 8, height: 8)
-                        Text("停止录屏")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text(recording.elapsedText)
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        Spacer()
-                        if let stopShortcutHint {
-                            Text(stopShortcutHint)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .opacity(0.9)
-                        }
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 11))
+                HStack(spacing: 8) {
+                    Button {
+                        model.togglePauseRecording()
+                    } label: {
+                        Image(systemName: recording.isPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(OnePaneTheme.amber)
+                            )
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(OnePaneTheme.danger)
-                    )
+                    .buttonStyle(.plain)
+                    .help(recording.isPaused ? "继续录制" : "暂停录制")
+
+                    Button {
+                        model.stopRecording()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 8, height: 8)
+                                .opacity(recording.isPaused ? 0.5 : 1)
+                            Text(recording.isPaused ? "已暂停 · 停止" : "停止录屏")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(recording.elapsedText)
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            Spacer()
+                            if let stopShortcutHint {
+                                Text(stopShortcutHint)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .opacity(0.9)
+                            }
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 11))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(OnePaneTheme.danger)
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             } else {
                 HStack(spacing: 9) {
                     ProgressView()

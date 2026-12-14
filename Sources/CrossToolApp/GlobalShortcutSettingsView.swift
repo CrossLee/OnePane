@@ -27,6 +27,7 @@ struct GlobalShortcutSettingsSection: View {
         .recordRegion,
         .recordWindow,
         .stopRecording,
+        .togglePauseRecording,
     ]
     private let colorCommands: [GlobalShortcutCommand] = [
         .pickColor,
