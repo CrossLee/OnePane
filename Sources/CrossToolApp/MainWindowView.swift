@@ -285,7 +285,7 @@ struct MainWindowView: View {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 10.5))
                             .foregroundStyle(OnePaneTheme.gold)
-                        Text(model.compactShortcutLabel(for: .toggleFlashBar) ?? "⌥ Space")
+                        Text(model.compactShortcutLabel(for: .toggleFlashBar) ?? "全局闪窗")
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(OnePaneTheme.ink2)
                             .lineLimit(1)
@@ -853,7 +853,9 @@ private struct OverviewTabView: View {
                 model.toggleFlashBar()
             } label: {
                 HStack(spacing: 6) {
-                    WarmKeycap(text: model.compactShortcutLabel(for: .toggleFlashBar) ?? "⌥ Space")
+                    if let shortcut = model.compactShortcutLabel(for: .toggleFlashBar) {
+                        WarmKeycap(text: shortcut)
+                    }
                     Text("全局闪窗")
                         .font(.system(size: 12))
                         .foregroundStyle(OnePaneTheme.ink2)

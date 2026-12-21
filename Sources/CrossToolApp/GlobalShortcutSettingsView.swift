@@ -131,9 +131,15 @@ struct GlobalShortcutSettingsSection: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(command.title)
                     .font(.body.weight(.medium))
-                Text("当前：\(model.shortcutLabel(for: command))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if model.shortcutRegistrationFailure?.failedCommands.contains(command) == true {
+                    Text("\(model.shortcutLabel(for: command)) 暂未启用，正在重试")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("当前：\(model.shortcutLabel(for: command))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Spacer(minLength: 20)
@@ -173,22 +179,21 @@ struct GlobalShortcutSettingsSection: View {
                 Label("正在录制，现有全局快捷键已暂时停用", systemImage: "keyboard")
                     .font(.callout)
                     .foregroundStyle(Color.crossToolAccent)
-            } else if let applyError {
-                Label(applyError, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-            } else if let successMessage {
-                Label(successMessage, systemImage: "checkmark.circle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.green)
-            } else if let warning = model.globalShortcutWarning {
-                Label(warning, systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-            } else if !hasPendingChanges {
-                Label("当前快捷键已启用", systemImage: "checkmark.circle")
-                    .font(.callout)
-                    .foregroundStyle(.green)
+            } else {
+                if let applyError {
+                    Label(applyError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+                if let warning = model.globalShortcutWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                } else if applyError == nil, !hasPendingChanges {
+                    Label(successMessage ?? "当前快捷键已启用", systemImage: "checkmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                }
             }
         }
     }
@@ -202,6 +207,13 @@ struct GlobalShortcutSettingsSection: View {
                 recordingCommand != nil
                     || stagedShortcuts == model.defaultGlobalShortcuts
             )
+
+            if model.shortcutRegistrationFailure != nil {
+                Button("立即重试", systemImage: "arrow.clockwise") {
+                    model.retryUnavailableShortcuts()
+                }
+                .disabled(recordingCommand != nil)
+            }
 
             Spacer()
 

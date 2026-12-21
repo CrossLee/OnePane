@@ -60,7 +60,9 @@ final class AppModel: ObservableObject {
     // synchronously to prevent overlapping work.
     private(set) var isCapturing = false
     @Published private(set) var hasScreenCapturePermission = CGPreflightScreenCaptureAccess()
-    @Published private(set) var globalShortcutWarning: String?
+    @Published private(set) var shortcutRegistrationFailure: GlobalHotKeyManager.StartResult?
+    private var shortcutMigrationNotice: String?
+    private var pendingShortcutMigration = false
     @Published private(set) var globalShortcuts = GlobalShortcutCommand.defaultGlobalShortcuts
     @Published var selectedDestination: SidebarDestination? = .home
     @Published private(set) var mainWindowOpenRequestID = 0
@@ -115,7 +117,7 @@ final class AppModel: ObservableObject {
     init(defaults: UserDefaults = .standard, storageRoot: URL? = nil) {
         let directories = Self.makeDirectories(root: storageRoot)
         let clipboardHistoryObservationGate = ClipboardHistoryObservationGate()
-        let shortcutLoadResult = Self.loadGlobalShortcuts()
+        let shortcutLoadResult = Self.loadGlobalShortcuts(from: defaults)
         let loadedAccessCode = ShareAccessCodePreferences.load(from: defaults)
         Self.removeStaleScreenshotDrafts(in: directories.drafts)
         let createdStore: SharedContentStore
@@ -228,32 +230,13 @@ final class AppModel: ObservableObject {
         let hotKeyManager = GlobalHotKeyManager { [weak self] (command: GlobalShortcutCommand) in
             self?.performGlobalShortcut(command)
         }
-        globalHotKeyManager = hotKeyManager
-        let shortcutResult = hotKeyManager.start(shortcuts: globalShortcuts)
-        if !shortcutResult.succeeded {
-            globalShortcutWarning = Self.inactiveShortcutSetMessage(for: shortcutResult)
-            let failed = shortcutResult.failedCommands
-                .map { $0.shortcutLabel(using: globalShortcuts) }
-                .joined(separator: "、")
-            Self.logger.error("Global shortcut registration failed: \(failed, privacy: .public)")
-        } else {
-            if shortcutLoadResult.shouldPersist,
-               let encoded = try? JSONEncoder().encode(
-                   PersistedGlobalToolShortcuts(globalShortcuts)
-               ) {
-                UserDefaults.standard.set(
-                    encoded,
-                    forKey: Self.globalToolShortcutsDefaultsKey
-                )
-            }
-            globalShortcutWarning = shortcutLoadResult.migrationNotice
-            let labels = GlobalShortcutCommand.allCases
-                .compactMap { command in
-                    globalShortcuts[command].map { "\(command.title):\($0.displayLabel)" }
-                }
-                .joined(separator: "/")
-            Self.logger.info("Registered global tool shortcuts: \(labels, privacy: .public)")
+        hotKeyManager.onRetry = { [weak self] result in
+            self?.updateShortcutStatus(result)
         }
+        globalHotKeyManager = hotKeyManager
+        pendingShortcutMigration = shortcutLoadResult.shouldPersist
+        shortcutMigrationNotice = shortcutLoadResult.migrationNotice
+        updateShortcutStatus(hotKeyManager.start(shortcuts: globalShortcuts))
 
         self.quickFlashController = QuickFlashPanelController(appModel: self)
         clipboardHistory.start()
@@ -301,6 +284,46 @@ final class AppModel: ObservableObject {
         GlobalShortcutCommand.defaultGlobalShortcuts
     }
 
+    var globalShortcutWarning: String? {
+        guard let result = shortcutRegistrationFailure else { return shortcutMigrationNotice }
+        let failure = Self.shortcutFailureMessage(for: result)
+        guard result.validationIssues.isEmpty else { return failure }
+        let active = result.registrations.filter(\.succeeded).count
+        return "\(failure)。已启用 \(active)/\(result.shortcuts.count) 个快捷键，未启用的将自动重试。"
+    }
+
+    private func updateShortcutStatus(_ result: GlobalHotKeyManager.StartResult) {
+        if result.succeeded {
+            if pendingShortcutMigration,
+               let encoded = try? JSONEncoder().encode(PersistedGlobalToolShortcuts(globalShortcuts)) {
+                defaults.set(encoded, forKey: Self.globalToolShortcutsDefaultsKey)
+                pendingShortcutMigration = false
+            }
+            if shortcutRegistrationFailure != nil {
+                shortcutRegistrationFailure = nil
+                Self.logger.notice("Global shortcuts recovered: \(result.shortcuts.count) active")
+            } else {
+                Self.logger.notice("Global shortcuts registered: \(result.shortcuts.count) active")
+            }
+            return
+        }
+
+        // A long-lived conflict should neither flood the log nor refresh every
+        // observing view each time the same registration fails.
+        guard shortcutRegistrationFailure != result else { return }
+        shortcutRegistrationFailure = result
+        let failures = result.registrations.filter { !$0.succeeded }.map {
+            "\($0.command.rawValue) \($0.shortcut.displayLabel) OSStatus=\($0.status)"
+        }.joined(separator: ", ")
+        let active = result.registrations.filter(\.succeeded).count
+        Self.logger.error("Global shortcuts active \(active)/\(result.shortcuts.count), handler=\(result.handlerStatus), failed: \(failures, privacy: .public)")
+    }
+
+    func retryUnavailableShortcuts() {
+        guard !isGlobalShortcutRecordingActive else { return }
+        globalHotKeyManager?.retryUnavailable()
+    }
+
     func shortcutLabel(for mode: ScreenshotMode) -> String {
         shortcutLabel(for: mode.shortcutCommand)
     }
@@ -310,11 +333,16 @@ final class AppModel: ObservableObject {
     }
 
     func configuredShortcutLabel(for command: GlobalShortcutCommand) -> String? {
-        globalShortcuts[command]?.displayLabel
+        availableShortcut(for: command)?.displayLabel
     }
 
     func compactShortcutLabel(for command: GlobalShortcutCommand) -> String? {
-        globalShortcuts[command]?.compactSymbolLabel
+        availableShortcut(for: command)?.compactSymbolLabel
+    }
+
+    private func availableShortcut(for command: GlobalShortcutCommand) -> GlobalShortcut? {
+        guard shortcutRegistrationFailure?.failedCommands.contains(command) != true else { return nil }
+        return globalShortcuts[command]
     }
 
     func setAutoStartServerOnLaunch(_ enabled: Bool) {
@@ -342,37 +370,25 @@ final class AppModel: ObservableObject {
         // Encode before touching the active registrations. This makes the
         // operation transactional even if the persisted representation fails.
         let encoded = try JSONEncoder().encode(PersistedGlobalToolShortcuts(shortcuts))
-        guard let globalHotKeyManager else {
+        guard let globalHotKeyManager, !isGlobalShortcutRecordingActive else {
             throw GlobalShortcutSettingsError.unavailable
         }
 
         let result = globalHotKeyManager.reconfigure(shortcuts: shortcuts)
         guard result.succeeded else {
             let failure = Self.shortcutFailureMessage(for: result.startResult)
-            if result.rollbackSucceeded {
-                // The candidate failed, but the previously working set is
-                // active again. Surface the rejected candidate through the
-                // thrown error without leaving a stale global warning behind.
-                globalShortcutWarning = nil
-                Self.logger.error("Global shortcut update rejected and previous bindings restored")
-                throw GlobalShortcutSettingsError.registrationFailed(failure)
-            }
-
-            let rollbackFailure: String
             if let rollbackResult = result.rollbackStartResult {
-                rollbackFailure = Self.shortcutFailureMessage(for: rollbackResult)
-            } else {
-                rollbackFailure = "没有可恢复的旧配置"
+                updateShortcutStatus(rollbackResult)
             }
-            let message = "\(failure)。原快捷键也未能恢复：\(rollbackFailure)；当前已配置的全局快捷键均未启用"
-            globalShortcutWarning = message
-            Self.logger.fault("Global shortcut update and rollback both failed")
-            throw GlobalShortcutSettingsError.rollbackFailed(message)
+            Self.logger.error("Global shortcut update rejected: \(failure, privacy: .public)")
+            throw GlobalShortcutSettingsError.registrationFailed("\(failure)。更改未保存，已保留原配置。")
         }
 
         globalShortcuts = shortcuts
-        UserDefaults.standard.set(encoded, forKey: Self.globalToolShortcutsDefaultsKey)
-        globalShortcutWarning = nil
+        defaults.set(encoded, forKey: Self.globalToolShortcutsDefaultsKey)
+        pendingShortcutMigration = false
+        shortcutMigrationNotice = nil
+        updateShortcutStatus(result.startResult)
         notice = "新的全局快捷键已启用"
     }
 
@@ -386,10 +402,7 @@ final class AppModel: ObservableObject {
             return
         }
 
-        let result = globalHotKeyManager.start(shortcuts: globalShortcuts)
-        globalShortcutWarning = result.succeeded
-            ? nil
-            : Self.inactiveShortcutSetMessage(for: result)
+        updateShortcutStatus(globalHotKeyManager.start(shortcuts: globalShortcuts))
     }
 
     private func performGlobalShortcut(_ command: GlobalShortcutCommand) {
@@ -1349,8 +1362,8 @@ final class AppModel: ObservableObject {
     private static let legacyScreenshotShortcutsDefaultsKey = "globalScreenshotShortcuts.v1"
     private static let autoStartServerDefaultsKey = "onepane.autoStartServerOnLaunch.v1"
 
-    private static func loadGlobalShortcuts() -> GlobalShortcutLoadResult {
-        if let data = UserDefaults.standard.data(forKey: globalToolShortcutsDefaultsKey),
+    private static func loadGlobalShortcuts(from defaults: UserDefaults) -> GlobalShortcutLoadResult {
+        if let data = defaults.data(forKey: globalToolShortcutsDefaultsKey),
            let persisted = try? JSONDecoder().decode(PersistedGlobalToolShortcuts.self, from: data),
            persisted.version == PersistedGlobalToolShortcuts.currentVersion,
            let prepared = prepareLoadedGlobalShortcuts(
@@ -1360,7 +1373,7 @@ final class AppModel: ObservableObject {
             return prepared
         }
 
-        guard let legacyData = UserDefaults.standard.data(
+        guard let legacyData = defaults.data(
             forKey: legacyScreenshotShortcutsDefaultsKey
         ) else {
             return GlobalShortcutLoadResult(
@@ -1501,12 +1514,6 @@ final class AppModel: ObservableObject {
         return "快捷键 \(labels) 无法启用，可能已被另一个一镜、macOS 或其他应用占用（错误码 \(codes)）"
     }
 
-    private static func inactiveShortcutSetMessage(
-        for result: GlobalHotKeyManager.StartResult
-    ) -> String {
-        "\(shortcutFailureMessage(for: result))；为避免部分生效，当前已配置的全局快捷键均未启用"
-    }
-
     private static func makeDirectories(root customRoot: URL? = nil) -> (
         inbox: URL,
         screenshots: URL,
@@ -1624,13 +1631,11 @@ private enum GlobalShortcutSettingsError: LocalizedError {
     case invalid(String)
     case unavailable
     case registrationFailed(String)
-    case rollbackFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .invalid(let message),
-             .registrationFailed(let message),
-             .rollbackFailed(let message):
+             .registrationFailed(let message):
             return message
         case .unavailable:
             return "全局快捷键服务暂时不可用，请重新打开一镜后再试"

@@ -156,10 +156,20 @@ private struct MenuBarPanelContentView: View {
                     Text("MB")
                         .font(.system(size: 13, weight: .medium, design: .monospaced))
                         .foregroundStyle(OnePaneTheme.ink2)
-                    Text(statusSummaryText)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(statusSummaryColor)
-                        .padding(.leading, 2)
+                    if let failure = model.shortcutRegistrationFailure, !recording.isRecording {
+                        Button("重试 \(failure.failedCommands.count) 个快捷键") {
+                            model.retryUnavailableShortcuts()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(OnePaneTheme.amber)
+                        .help(model.globalShortcutWarning ?? "")
+                    } else {
+                        Text(statusSummaryText)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(statusSummaryColor)
+                            .padding(.leading, 2)
+                    }
                 }
                 Spacer()
                 Button {
@@ -170,7 +180,7 @@ private struct MenuBarPanelContentView: View {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(OnePaneTheme.gold)
-                        Text(model.compactShortcutLabel(for: .toggleFlashBar) ?? "⌥ Space")
+                        Text(model.compactShortcutLabel(for: .toggleFlashBar) ?? "全局闪窗")
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(OnePaneTheme.ink1)
                     }

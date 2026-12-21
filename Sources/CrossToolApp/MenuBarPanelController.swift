@@ -339,6 +339,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.model.macScrollSettings.refresh()
+                self?.model.retryUnavailableShortcuts()
             }
             .store(in: &cancellables)
 
@@ -346,6 +347,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.model.macScrollSettings.restartAfterWake()
+                self?.model.retryUnavailableShortcuts()
             }
             .store(in: &cancellables)
     }

@@ -177,7 +177,7 @@ final class GlobalHotKeyManager {
         }
     }
 
-    struct RegistrationResult {
+    struct RegistrationResult: Equatable {
         let command: GlobalShortcutCommand
         let shortcut: GlobalShortcut
         let status: OSStatus
@@ -188,7 +188,7 @@ final class GlobalHotKeyManager {
         var mode: ScreenshotMode? { command.screenshotMode }
     }
 
-    struct StartResult {
+    struct StartResult: Equatable {
         let shortcuts: [GlobalShortcutCommand: GlobalShortcut]
         let validationIssues: [ValidationIssue]
         let handlerStatus: OSStatus
@@ -239,15 +239,31 @@ final class GlobalHotKeyManager {
     typealias Action = @MainActor @Sendable (GlobalShortcutCommand) -> Void
     typealias LegacyScreenshotAction = @MainActor @Sendable (ScreenshotMode) -> Void
 
+    enum Registration {
+        case active(unregister: () -> Void)
+        case failed(OSStatus)
+    }
+    typealias Register = (GlobalShortcutCommand, GlobalShortcut) -> Registration
+
     private static let signature: OSType = 0x4352_5354 // "CRST"
     private let action: Action
+    private let register: Register
     private var eventHandlerRef: EventHandlerRef?
-    private var hotKeyRefs: [EventHotKeyRef] = []
+    private var unregister: [GlobalShortcutCommand: () -> Void] = [:]
     private var pressedCommands: Set<GlobalShortcutCommand> = []
+    private var retryTask: Task<Void, Never>?
+    private var retryDelay: Duration = .seconds(1)
+    var onRetry: ((StartResult) -> Void)?
+    // Includes keys temporarily unavailable at login.
     private(set) var configuredShortcuts: [GlobalShortcutCommand: GlobalShortcut]?
 
-    init(action: @escaping Action) {
+    init(register: Register? = nil, action: @escaping Action) {
+        self.register = register ?? Self.registerWithCarbon
         self.action = action
+    }
+
+    isolated deinit {
+        stop()
     }
 
     /// Temporary source compatibility while screenshot-only callers migrate
@@ -275,6 +291,12 @@ final class GlobalHotKeyManager {
             )
         }
 
+        configuredShortcuts = shortcuts
+        return registerMissing(shortcuts)
+    }
+
+    private func installHandlerIfNeeded() -> OSStatus {
+        guard eventHandlerRef == nil else { return noErr }
         let eventTypes = [
             EventTypeSpec(
                 eventClass: OSType(kEventClassKeyboard),
@@ -296,58 +318,79 @@ final class GlobalHotKeyManager {
                 &installedHandler
             )
         }
-        guard handlerStatus == noErr, let installedHandler else {
-            return StartResult(
-                shortcuts: shortcuts,
-                validationIssues: [],
-                handlerStatus: handlerStatus,
-                registrations: []
-            )
-        }
+        guard handlerStatus == noErr else { return handlerStatus }
+        guard let installedHandler else { return OSStatus(eventInternalErr) }
         eventHandlerRef = installedHandler
+        return noErr
+    }
 
+    private static func registerWithCarbon(
+        command: GlobalShortcutCommand,
+        shortcut: GlobalShortcut
+    ) -> Registration {
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            shortcut.keyCode,
+            carbonModifiers(shortcut.modifiers),
+            EventHotKeyID(signature: signature, id: command.registrationID),
+            GetApplicationEventTarget(),
+            UInt32(kEventHotKeyExclusive),
+            &ref
+        )
+        guard status == noErr else { return .failed(status) }
+        guard let ref else { return .failed(OSStatus(eventInternalErr)) }
+        return .active { UnregisterEventHotKey(ref) }
+    }
+
+    // Retain live registrations and their press/release state. A retry must
+    // never give another process a chance to take a working shortcut.
+    private func registerMissing(
+        _ shortcuts: [GlobalShortcutCommand: GlobalShortcut]
+    ) -> StartResult {
+        let handlerStatus = installHandlerIfNeeded()
         var registrations: [RegistrationResult] = []
-        registrations.reserveCapacity(GlobalShortcutCommand.allCases.count)
-
-        for command in GlobalShortcutCommand.allCases {
-            guard let shortcut = shortcuts[command] else { continue }
-            var hotKeyRef: EventHotKeyRef?
-            let identifier = EventHotKeyID(
-                signature: Self.signature,
-                id: command.registrationID
-            )
-            let status = RegisterEventHotKey(
-                shortcut.keyCode,
-                Self.carbonModifiers(shortcut.modifiers),
-                identifier,
-                GetApplicationEventTarget(),
-                UInt32(kEventHotKeyExclusive),
-                &hotKeyRef
-            )
-            if status == noErr, let hotKeyRef {
-                hotKeyRefs.append(hotKeyRef)
+        if handlerStatus == noErr {
+            for command in GlobalShortcutCommand.allCases {
+                guard let shortcut = shortcuts[command] else { continue }
+                var status: OSStatus = noErr
+                if unregister[command] == nil {
+                    switch register(command, shortcut) {
+                    case .active(let release):
+                        unregister[command] = release
+                    case .failed(let error):
+                        status = error
+                    }
+                }
+                registrations.append(
+                    RegistrationResult(command: command, shortcut: shortcut, status: status)
+                )
             }
-            registrations.append(
-                RegistrationResult(command: command, shortcut: shortcut, status: status)
-            )
         }
-
         let result = StartResult(
             shortcuts: shortcuts,
             validationIssues: [],
             handlerStatus: handlerStatus,
             registrations: registrations
         )
-        guard result.succeeded else {
-            // Never leave a partially active shortcut set behind. In
-            // particular, a collision on one command must not silently switch
-            // the other commands to the candidate configuration.
-            stop()
-            return result
+        if !result.succeeded {
+            // Retry quickly during login, then back off for persistent conflicts.
+            let delay = retryDelay
+            retryDelay = min(delay * 2, .seconds(60))
+            retryTask = Task { [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.retryUnavailable()
+            }
         }
-
-        configuredShortcuts = shortcuts
         return result
+    }
+
+    func retryUnavailable() {
+        guard let shortcuts = configuredShortcuts, unregister.count < shortcuts.count else { return }
+        retryTask?.cancel()
+        retryTask = nil
+        let result = registerMissing(shortcuts)
+        onRetry?(result)
     }
 
     /// Temporary source compatibility for the previous screenshot-only map.
@@ -363,9 +406,14 @@ final class GlobalHotKeyManager {
         let previousShortcuts = configuredShortcuts
         let startResult = start(shortcuts: shortcuts)
         let rollbackStartResult: StartResult?
-        if !startResult.succeeded, let previousShortcuts {
+        if startResult.succeeded {
+            rollbackStartResult = nil
+        } else if let previousShortcuts {
+            // Only a committed set may remain partially active. Discard the
+            // failed candidate and retry missing keys from the original set.
             rollbackStartResult = start(shortcuts: previousShortcuts)
         } else {
+            stop()
             rollbackStartResult = nil
         }
         return ReconfigurationResult(
@@ -385,10 +433,11 @@ final class GlobalHotKeyManager {
     }
 
     func stop() {
-        for hotKeyRef in hotKeyRefs {
-            UnregisterEventHotKey(hotKeyRef)
-        }
-        hotKeyRefs.removeAll()
+        retryTask?.cancel()
+        retryTask = nil
+        retryDelay = .seconds(1)
+        for release in unregister.values { release() }
+        unregister.removeAll()
 
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
@@ -446,6 +495,7 @@ final class GlobalHotKeyManager {
     }
 
     private func handle(command: GlobalShortcutCommand, eventKind: UInt32) {
+        guard unregister[command] != nil else { return }
         if eventKind == UInt32(kEventHotKeyReleased) {
             pressedCommands.remove(command)
             return
