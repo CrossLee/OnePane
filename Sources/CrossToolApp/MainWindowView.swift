@@ -1583,7 +1583,7 @@ private struct WarmActivityHeatmapGrid: View, Equatable {
     let onSelectDay: (String) -> Void
     let onHoverDay: (TransferCalendarDay?) -> Void
 
-    static func == (lhs: WarmActivityHeatmapGrid, rhs: WarmActivityHeatmapGrid) -> Bool {
+    nonisolated static func == (lhs: WarmActivityHeatmapGrid, rhs: WarmActivityHeatmapGrid) -> Bool {
         lhs.weeks == rhs.weeks
             && lhs.selectedDayKey == rhs.selectedDayKey
             && lhs.cellSize == rhs.cellSize

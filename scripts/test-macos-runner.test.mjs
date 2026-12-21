@@ -26,6 +26,19 @@ test('discovers Core module, individual app suites and standalone functions dyna
   }
 });
 
+test('isolates each screenshot editor window test and still requires its summary', () => {
+  const suite = 'CrossToolAppTests.ScreenshotEditorWindowControllerTests';
+  const ids = [`${suite}/titleBarPinCreatesDetachedImage()`, `${suite}/cropAndUndoRestoreExactDimensions()`];
+  const groups = discoverGroups(ids.join('\n'));
+  assert.equal(groups.length, 2);
+  for (const group of groups) {
+    assert.equal(group.tests.length, 1);
+    assert.deepEqual(ids.filter(id => new RegExp(group.filter).test(id)), group.tests);
+    assert.throws(() => verifyGroupResult(group, result('')));
+    assert.deepEqual(verifyGroupResult(group, result(summary(1))), { xctest: 0, swiftTesting: 1 });
+  }
+});
+
 for (const [name, value] of [
   ['empty discovery', ''], ['invalid output', 'Build complete!'],
   ['duplicate test', `${listing}\nCrossToolCoreTests.httpFlow()`],

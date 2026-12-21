@@ -1098,7 +1098,8 @@ enum OnePaneFormatters {
             if calendar.isDate(date, inSameDayAs: now) {
                 return "\(Int(elapsed / 3_600)) 小时前"
             }
-            if calendar.isDateInYesterday(date) {
+            if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+               calendar.isDate(date, inSameDayAs: yesterday) {
                 return "昨天 \(timeOnlyFormatter.string(from: date))"
             }
         }

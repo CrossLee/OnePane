@@ -1,5 +1,6 @@
 import AppKit
-import ApplicationServices
+// The SDK exposes this read-only options key as an unannotated C global.
+@preconcurrency import var ApplicationServices.kAXTrustedCheckOptionPrompt
 import CoreGraphics
 import CrossToolCore
 import Foundation

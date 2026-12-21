@@ -5,7 +5,7 @@ import CrossToolCore
 import ImageIO
 import SwiftUI
 #if canImport(Translation)
-import Translation
+@preconcurrency import Translation
 #endif
 import UniformTypeIdentifiers
 
@@ -1913,7 +1913,7 @@ final class QuickFlashPanelController: NSObject, NSWindowDelegate {
         startTrackingPasteboardRecency()
     }
 
-    deinit {
+    isolated deinit {
         pasteboardPollTimer?.invalidate()
     }
 

@@ -117,7 +117,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
         receive(on: connection, buffer: Data())
     }
 
-    private final class SpilledRequestBody {
+    // Each receive hands its updated byte count to the next callback by value.
+    private struct SpilledRequestBody: Sendable {
         let headerData: Data
         let expectedBodyLength: Int
         let tempURL: URL
@@ -137,7 +138,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             self.handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         }
 
-        func append(_ slice: Data.SubSequence) throws {
+        mutating func append(_ slice: Data.SubSequence) throws {
             let remaining = expectedBodyLength - writtenBytes
             guard remaining > 0 else { return }
             let toWriteCount = min(remaining, slice.count)
@@ -198,7 +199,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                     if let headerRange {
                         let expectedBodyLength = expectedLength - headerRange.upperBound
                         if expectedBodyLength > self.uploadSpillThresholdBytes {
-                            let spilled = try SpilledRequestBody(
+                            var spilled = try SpilledRequestBody(
                                 headerData: Data(updatedBuffer[..<headerRange.upperBound]),
                                 expectedBodyLength: expectedBodyLength
                             )
@@ -232,6 +233,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
 
     private func receiveSpilled(on connection: NWConnection, spilled: SpilledRequestBody) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            var spilled = spilled
             guard let self else {
                 spilled.cleanup()
                 connection.cancel()

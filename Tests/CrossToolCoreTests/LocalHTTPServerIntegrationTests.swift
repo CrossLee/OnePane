@@ -84,6 +84,18 @@ func liveHTTPServerCompletesBrowserFlow() async throws {
     #expect((uploadedDownloadResponse as? HTTPURLResponse)?.statusCode == 200)
     #expect(uploadedDownloadData == Data("real upload".utf8))
 
+    // Cross the spill threshold and verify the final short chunk as well.
+    var largeBytes = Data(repeating: 0x41, count: 1_048_576)
+    largeBytes.append(Data("last chunk".utf8))
+    var largeBody = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"large.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8)
+    largeBody.append(largeBytes)
+    largeBody.append(Data("\r\n--\(boundary)--\r\n".utf8))
+    uploadRequest.httpBody = largeBody
+    let (_, largeResponse) = try await browserA.data(for: uploadRequest)
+    #expect((largeResponse as? HTTPURLResponse)?.statusCode == 201)
+    let largeFile = try #require(store.incomingSnapshot().first { $0.title == "large.bin" }?.fileURL)
+    #expect(try Data(contentsOf: largeFile) == largeBytes)
+
     let forbiddenURL = try #require(URL(string: "\(base.absoluteString)/api/items"))
     let (_, forbiddenResponse) = try await URLSession.shared.data(from: forbiddenURL)
     #expect((forbiddenResponse as? HTTPURLResponse)?.statusCode == 403)

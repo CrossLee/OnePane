@@ -25,10 +25,15 @@ export function discoverGroups(output) {
     const [, module, testPath] = match;
     const swiftTesting = testPath.includes('(');
     const suiteOrFunction = testPath.split('/')[0].split('(')[0];
-    const name = module === 'CrossToolAppTests' ? suiteOrFunction : module;
+    // Closing pinned editor windows can terminate the AppKit helper before
+    // the remaining tests in this suite finish, even with exit status zero.
+    const isolateMethod = module === 'CrossToolAppTests' && suiteOrFunction === 'ScreenshotEditorWindowControllerTests';
+    const parts = isolateMethod ? testPath.split('(')[0].split('/')
+      : [module === 'CrossToolAppTests' ? suiteOrFunction : module];
+    const name = parts.join('.');
     // Use an unqualified token because SwiftPM and Swift Testing use different
     // qualified-name separators. Count checks below also detect overmatching.
-    const filter = `(^|[./])${escapeRegex(name)}([./(]|$)`;
+    const filter = `(^|[./])${parts.map(escapeRegex).join('[./]')}([./(]|$)`;
     const key = `${module}:${name}`;
     if (!groups.has(key)) groups.set(key, { name, module, filter, tests: [], xctest: 0, swiftTesting: 0 });
     const group = groups.get(key);
