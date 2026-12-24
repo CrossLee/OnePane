@@ -25,7 +25,7 @@
 
 | 平台 | 最新版本 | 安装包 | 状态 |
 | :--- | :--- | :--- | :--- |
-| **macOS 14+** · Apple Silicon / Intel | [v2.0.23](https://github.com/CrossLee/OnePane/releases/tag/v2.0.23) | **[下载 DMG](https://github.com/CrossLee/OnePane/releases/download/v2.0.23/OnePane-2.0.23-macos-universal2.dmg)** · [PKG](https://github.com/CrossLee/OnePane/releases/download/v2.0.23/OnePane-2.0.23-macos-universal2.pkg) · [ZIP](https://github.com/CrossLee/OnePane/releases/download/v2.0.23/OnePane-2.0.23-macos-universal2.zip) | Developer ID 签名 · Apple 公证 |
+| **macOS 14+** · Apple Silicon / Intel | [v2.0.24](https://github.com/CrossLee/OnePane/releases/tag/v2.0.24) | **[下载 DMG](https://github.com/CrossLee/OnePane/releases/download/v2.0.24/OnePane-2.0.24-macos-universal2.dmg)** · [PKG](https://github.com/CrossLee/OnePane/releases/download/v2.0.24/OnePane-2.0.24-macos-universal2.pkg) · [ZIP](https://github.com/CrossLee/OnePane/releases/download/v2.0.24/OnePane-2.0.24-macos-universal2.zip) | Developer ID 签名 · Apple 公证 |
 | **Windows 11** | — | — | **开发中** |
 
 > 提示：GitHub Release 页面中的 `Source code` 是源码压缩包，不是安装包。macOS 正式安装包为 Universal 2 通用二进制，原生支持 Apple Silicon 与 Intel，无需 Rosetta。
@@ -43,6 +43,8 @@
 
 ### 深色截图编辑器 — 截完即复制，标注、识字、贴图一步到位
 支持矩形/椭圆（描边与填充）、箭头、直线、画笔、荧光笔、马赛克/高斯模糊（框选与涂抹）、文字胶囊、自动递增序号、无损裁剪、Vision 本地 OCR 与置顶贴图（`S`），空闲时按 `Esc` 直接关闭。
+
+如果系统文字识别引擎连续报错，一镜会在新的本机进程中重试一次。识别时可以继续标注，无需关闭编辑器。
 
 <p align="center">
   <img src="docs/assets/onepane-editor.png" alt="一镜 OnePane 深色截图编辑器：完整顶栏标注工具与底部居中悬浮样式缩放栏" width="940" loading="lazy">

@@ -774,7 +774,7 @@ private final class RecordingScreenshotPasteboardWriter: ScreenshotPasteboardWri
 private struct ImmediateScreenshotTextRecognizer: ScreenshotTextRecognizing {
     let text: String
 
-    func recognizeText(in image: CGImage) async throws -> String {
+    func recognizeText(in input: ScreenshotOCRInput) async throws -> String {
         text
     }
 }
@@ -792,7 +792,7 @@ private actor SequenceScreenshotTextRecognizer: ScreenshotTextRecognizing {
         self.outcomes = outcomes
     }
 
-    func recognizeText(in image: CGImage) async throws -> String {
+    func recognizeText(in input: ScreenshotOCRInput) async throws -> String {
         let index = callCount
         callCount += 1
         let outcome = outcomes[min(index, outcomes.count - 1)]
@@ -813,7 +813,7 @@ private actor ControlledScreenshotTextRecognizer: ScreenshotTextRecognizing {
     private var callCount = 0
     private var continuations: [Int: CheckedContinuation<String, Error>] = [:]
 
-    func recognizeText(in image: CGImage) async throws -> String {
+    func recognizeText(in input: ScreenshotOCRInput) async throws -> String {
         let call = callCount
         callCount += 1
         return try await withCheckedThrowingContinuation { continuation in

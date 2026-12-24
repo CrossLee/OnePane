@@ -5,6 +5,11 @@ import SwiftUI
 @MainActor
 enum CrossToolApp {
     static func main() {
+        // A one-shot recovery process must never enter the GUI lifecycle or
+        // register shortcuts, monitor the clipboard, or open the share server.
+        if CommandLine.arguments.dropFirst().first == ScreenshotOCRWorker.argument {
+            ScreenshotOCRWorker.runChild()
+        }
         let app = NSApplication.shared
         let delegate = OnePawApplicationDelegate()
         app.delegate = delegate

@@ -751,16 +751,16 @@ final class ScreenshotEditorViewModel: ObservableObject {
 
         let requestID = UUID()
         let recognizer = textRecognizer
-        let image = textRecognitionImage
+        let input = ScreenshotOCRInput(image: textRecognitionImage, source: .file(sourceURL))
         textRecognitionRequestID = requestID
         recognizedText = ""
         textCopyMessage = nil
         textRecognitionState = .recognizing
 
-        textRecognitionTask = Task { [weak self, recognizer, image] in
+        textRecognitionTask = Task { [weak self, recognizer, input] in
             let result: Result<String, Error>
             do {
-                result = .success(try await recognizer.recognizeText(in: image))
+                result = .success(try await recognizer.recognizeText(in: input))
             } catch {
                 result = .failure(error)
             }

@@ -5,6 +5,7 @@ import SwiftUI
 struct ScreenshotEditorView: View {
     @ObservedObject var model: ScreenshotEditorViewModel
     @State private var showsOCRInspector = false
+    @State private var showsSlowRecognitionHint = false
     @State private var currentFitScale: Double = 1.0
 
     private var effectiveZoomScale: Double {
@@ -672,11 +673,23 @@ struct ScreenshotEditorView: View {
                     VStack(spacing: 12) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("正在本机识别中…")
+                        Text("正在本机识别文字…")
                             .font(.system(size: 12.5))
                             .foregroundStyle(OnePaneTheme.ink2)
+                        if showsSlowRecognitionHint {
+                            Text("系统加载识别模型可能需要几十秒。你可以继续标注。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(OnePaneTheme.ink2)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .task {
+                        do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                        if !Task.isCancelled { showsSlowRecognitionHint = true }
+                    }
+                    .onDisappear { showsSlowRecognitionHint = false }
 
                 case .recognized:
                     VStack(alignment: .leading, spacing: 10) {

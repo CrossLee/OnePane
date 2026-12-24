@@ -3,7 +3,7 @@ import ImageIO
 @testable import CrossToolApp
 import Testing
 
-@Suite("Screenshot OCR feature")
+@Suite("Screenshot OCR feature", .serialized)
 struct ScreenshotOCRFeatureTests {
     @Test("Very tall screenshots use overlapping bounded tiles")
     func longScreenshotTilePlan() throws {
@@ -96,7 +96,7 @@ struct ScreenshotOCRFeatureTests {
 
     @Test("Automatic failure falls back to CPU and keeps CPU mode sticky")
     func automaticFailureFallsBackAndStaysOnCPU() async throws {
-        let image = try existingChineseFixtureImage()
+        let input = try existingChineseFixture()
         let runner = ScriptedOCRAttemptRunner(outcomes: [
             .failure(domain: "com.apple.e5rt", code: 13, message: "compute path unavailable"),
             .text("CPU 识别成功"),
@@ -107,8 +107,8 @@ struct ScreenshotOCRFeatureTests {
             coordinator: ScreenshotOCRExecutionCoordinator()
         )
 
-        let first = try await recognizer.recognizeText(in: image)
-        let second = try await recognizer.recognizeText(in: image)
+        let first = try await recognizer.recognizeText(in: input)
+        let second = try await recognizer.recognizeText(in: input)
 
         #expect(first == "CPU 识别成功")
         #expect(second == "继续使用 CPU")
@@ -121,7 +121,7 @@ struct ScreenshotOCRFeatureTests {
 
     @Test("Cancellation never starts the CPU fallback")
     func cancellationDoesNotFallback() async throws {
-        let image = try existingChineseFixtureImage()
+        let input = try existingChineseFixture()
         let runner = ScriptedOCRAttemptRunner(outcomes: [
             .cancellation,
             .text("不应该执行")
@@ -132,25 +132,103 @@ struct ScreenshotOCRFeatureTests {
         )
 
         await #expect(throws: CancellationError.self) {
-            try await recognizer.recognizeText(in: image)
+            try await recognizer.recognizeText(in: input)
         }
         #expect(await runner.recordedModes() == [.automatic])
     }
 
+    @Test("A shared reader failure retries the original in a fresh process and avoids the broken runtime")
+    func freshReaderRemainsPreferred() async throws {
+        let input = try existingChineseFixture()
+        let runner = ScriptedOCRAttemptRunner(outcomes: [.readerFailure, .readerFailure])
+        let recovery = RecordingOCRRecovery(outcomes: [.text("本机恢复"), .text("第二次")])
+        let recognizer = VisionScreenshotTextRecognizer(
+            runner: runner, recovery: recovery, coordinator: ScreenshotOCRExecutionCoordinator()
+        )
+        #expect(try await recognizer.recognizeText(in: input) == "本机恢复")
+        #expect(try await recognizer.recognizeText(in: input) == "第二次")
+        #expect(await runner.recordedModes() == [.automatic, .cpuFallback])
+        #expect(await recovery.calls == 2)
+    }
+
+    @Test("A failing previously successful CPU mode can recover on its own")
+    func stickyCPUFailureRecovers() async throws {
+        let input = try existingChineseFixture()
+        let runner = ScriptedOCRAttemptRunner(outcomes: [
+            .readerFailure, .text("CPU"), .failure(domain: "com.apple.e5rt", code: 13, message: "runtime")
+        ])
+        let recovery = RecordingOCRRecovery(outcomes: [.text("恢复")])
+        let recognizer = VisionScreenshotTextRecognizer(
+            runner: runner, recovery: recovery, coordinator: ScreenshotOCRExecutionCoordinator()
+        )
+        #expect(try await recognizer.recognizeText(in: input) == "CPU")
+        #expect(try await recognizer.recognizeText(in: input) == "恢复")
+        #expect(await runner.recordedModes() == [.automatic, .cpuFallback, .cpuFallback])
+        #expect(await recovery.calls == 1)
+    }
+
+    @Test("An isolated failure stops after one attempt and a manual retry starts normally")
+    func failedRecoveryResetsRoute() async throws {
+        let input = try existingChineseFixture()
+        let runner = ScriptedOCRAttemptRunner(outcomes: [
+            .readerFailure, .readerFailure, .text("重试成功")
+        ])
+        let recovery = RecordingOCRRecovery(outcomes: [.failure])
+        let recognizer = VisionScreenshotTextRecognizer(
+            runner: runner, recovery: recovery, coordinator: ScreenshotOCRExecutionCoordinator()
+        )
+        do {
+            _ = try await recognizer.recognizeText(in: input)
+            Issue.record("Expected the isolated request to fail")
+        } catch ScreenshotTextRecognitionError.recoveryFailed {
+            #expect(!ScreenshotTextRecognitionError.recoveryFailed.localizedDescription.contains("CRImageReader"))
+        }
+        #expect(try await recognizer.recognizeText(in: input) == "重试成功")
+        #expect(await runner.recordedModes() == [.automatic, .cpuFallback, .automatic])
+        #expect(await recovery.calls == 1)
+    }
+
+    @Test("Cancellation of a fallback never becomes a recognition failure or spawns another request")
+    func fallbackCancellation() async throws {
+        let input = try existingChineseFixture()
+        let runner = ScriptedOCRAttemptRunner(outcomes: [
+            .readerFailure, .cancellation, .readerFailure, .readerFailure, .text("重试")
+        ])
+        let recovery = RecordingOCRRecovery(outcomes: [.cancel])
+        let recognizer = VisionScreenshotTextRecognizer(
+            runner: runner, recovery: recovery, coordinator: ScreenshotOCRExecutionCoordinator()
+        )
+        await #expect(throws: CancellationError.self) { try await recognizer.recognizeText(in: input) }
+        #expect(await recovery.calls == 0)
+        await #expect(throws: CancellationError.self) { try await recognizer.recognizeText(in: input) }
+        #expect(await recovery.calls == 1)
+        #expect(try await recognizer.recognizeText(in: input) == "重试")
+    }
+
+    @Test("Only the known underlying reader failures trigger isolation")
+    func readerFailureClassification() {
+        let reader = NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+        let wrapped = NSError(domain: "Vision", code: 9, userInfo: [NSUnderlyingErrorKey: reader])
+        #expect(ScreenshotOCRErrorSnapshot(error: wrapped).indicatesReaderFailure)
+        #expect(!ScreenshotOCRErrorSnapshot(error: NSError(domain: "Other", code: 1)).indicatesReaderFailure)
+        let other = NSError(domain: "TextRecognition.CRImageReaderError", code: 2)
+        #expect(!ScreenshotOCRErrorSnapshot(error: other).indicatesReaderFailure)
+    }
+
     @Test("Both attempt failures retain their error snapshots")
     func bothAttemptFailuresRetainDiagnostics() async throws {
-        let image = try existingChineseFixtureImage()
+        let input = try existingChineseFixture()
         let runner = ScriptedOCRAttemptRunner(outcomes: [
             .failure(domain: "Vision.Primary", code: 13, message: "automatic failed"),
             .failure(domain: "Vision.CPU", code: 27, message: "fallback failed")
         ])
+        let recovery = RecordingOCRRecovery(outcomes: [])
         let recognizer = VisionScreenshotTextRecognizer(
-            runner: runner,
-            coordinator: ScreenshotOCRExecutionCoordinator()
+            runner: runner, recovery: recovery, coordinator: ScreenshotOCRExecutionCoordinator()
         )
 
         do {
-            _ = try await recognizer.recognizeText(in: image)
+            _ = try await recognizer.recognizeText(in: input)
             Issue.record("Expected both OCR attempts to fail")
         } catch let error as ScreenshotTextRecognitionError {
             guard case .attemptsFailed(let primary, let fallback) = error else {
@@ -170,11 +248,12 @@ struct ScreenshotOCRFeatureTests {
         }
 
         #expect(await runner.recordedModes() == [.automatic, .cpuFallback])
+        #expect(await recovery.calls == 0)
     }
 
     @Test("Coordinator serializes work across separate recognizers")
     func coordinatorSerializesAcrossRecognizerInstances() async throws {
-        let image = try existingChineseFixtureImage()
+        let input = try existingChineseFixture()
         let runner = BlockingOCRAttemptRunner()
         let coordinator = ScreenshotOCRExecutionCoordinator()
         let firstRecognizer = VisionScreenshotTextRecognizer(
@@ -187,7 +266,7 @@ struct ScreenshotOCRFeatureTests {
         )
 
         let firstTask = Task {
-            try await firstRecognizer.recognizeText(in: image)
+            try await firstRecognizer.recognizeText(in: input)
         }
         var secondTask: Task<String, Error>?
 
@@ -197,7 +276,7 @@ struct ScreenshotOCRFeatureTests {
             })
 
             let launchedSecondTask = Task {
-                try await secondRecognizer.recognizeText(in: image)
+                try await secondRecognizer.recognizeText(in: input)
             }
             secondTask = launchedSecondTask
             try #require(await waitUntil {
@@ -227,7 +306,7 @@ struct ScreenshotOCRFeatureTests {
 
     @Test("Cancelling queued OCR removes it immediately without entering the runner")
     func queuedCancellationIsImmediate() async throws {
-        let image = try existingChineseFixtureImage()
+        let input = try existingChineseFixture()
         let runner = BlockingOCRAttemptRunner()
         let coordinator = ScreenshotOCRExecutionCoordinator()
         let firstRecognizer = VisionScreenshotTextRecognizer(
@@ -240,7 +319,7 @@ struct ScreenshotOCRFeatureTests {
         )
 
         let firstTask = Task {
-            try await firstRecognizer.recognizeText(in: image)
+            try await firstRecognizer.recognizeText(in: input)
         }
         var queuedTask: Task<String, Error>?
 
@@ -248,7 +327,7 @@ struct ScreenshotOCRFeatureTests {
             try #require(await waitUntil { await runner.startedCount() == 1 })
 
             let launchedQueuedTask = Task {
-                try await queuedRecognizer.recognizeText(in: image)
+                try await queuedRecognizer.recognizeText(in: input)
             }
             queuedTask = launchedQueuedTask
             try #require(await waitUntil {
@@ -280,13 +359,77 @@ struct ScreenshotOCRFeatureTests {
 
     @Test("Existing Chinese screenshot is recognized with the CPU fallback")
     func existingChineseFixtureCPURecognitionSmoke() async throws {
-        let image = try existingChineseFixtureImage()
+        let input = try existingChineseFixture()
         let text = try await VisionScreenshotOCRAttemptRunner().recognizeText(
-            in: image,
+            in: input.image,
             mode: .cpuFallback
         )
 
         #expect(text.contains("截图"))
+    }
+
+    @Test("The app's headless worker recognizes both file and in-memory inputs")
+    func workerRoundTrip() async throws {
+        let input = try existingChineseFixture()
+        guard case .file(let url) = input.source else {
+            Issue.record("Expected a file fixture")
+            return
+        }
+        let data = try Data(contentsOf: url)
+        let memory = ScreenshotOCRInput(image: input.image, source: .data(data))
+        let runner = ScriptedOCRAttemptRunner(outcomes: [.readerFailure, .readerFailure])
+        let recognizer = VisionScreenshotTextRecognizer(
+            runner: runner, recovery: testWorker, coordinator: ScreenshotOCRExecutionCoordinator()
+        )
+        let fileText = try await recognizer.recognizeText(in: input)
+        let memoryText = try await recognizer.recognizeText(in: memory)
+        #expect(fileText.contains("截图"))
+        #expect(memoryText.contains("截图"))
+        #expect(await runner.recordedModes() == [.automatic, .cpuFallback])
+    }
+
+    @Test("Bad worker input fails closed without returning an empty success")
+    func workerRejectsInvalidData() async throws {
+        let input = try existingChineseFixture()
+        let invalid = ScreenshotOCRInput(image: input.image, source: .data(Data("invalid".utf8)))
+        await #expect(throws: (any Error).self) {
+            try await testWorker.recognizeText(in: invalid)
+        }
+    }
+
+    @Test("A worker timeout never returns partial text")
+    func workerTimeout() async throws {
+        let input = try existingChineseFixture()
+        let worker = ScreenshotOCRWorker(executableURL: testWorker.executableURL, timeout: .milliseconds(1))
+        let start = ContinuousClock.now
+        await #expect(throws: (any Error).self) {
+            try await worker.recognizeText(in: input)
+        }
+        #expect(ContinuousClock.now - start < .seconds(5))
+    }
+
+    @Test("A real worker cancellation releases the OCR coordinator")
+    func cancelledWorkerDoesNotBlockTheQueue() async throws {
+        let input = try existingChineseFixture()
+        let coordinator = ScreenshotOCRExecutionCoordinator()
+        let runner = ScriptedOCRAttemptRunner(outcomes: [.readerFailure, .readerFailure, .text("下一次")])
+        let recognizer = VisionScreenshotTextRecognizer(
+            runner: runner, recovery: testWorker, coordinator: coordinator
+        )
+        let task = Task { try await recognizer.recognizeText(in: input) }
+        let started = await waitUntil { await runner.recordedModes().count == 2 }
+        #expect(started)
+        task.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await taskValue(task, named: "cancelled worker")
+        }
+        #expect(try await recognizer.recognizeText(in: input) == "下一次")
+        #expect(coordinator.pendingRequestCount() == 0)
+    }
+
+    private var testWorker: ScreenshotOCRWorker {
+        let products = Bundle(for: OCRTestBundle.self).bundleURL.deletingLastPathComponent()
+        return ScreenshotOCRWorker(executableURL: products.appendingPathComponent("CrossToolApp"))
     }
 
     private func fragment(
@@ -311,7 +454,7 @@ struct ScreenshotOCRFeatureTests {
         )
     }
 
-    private func existingChineseFixtureImage() throws -> CGImage {
+    private func existingChineseFixture() throws -> ScreenshotOCRInput {
         let repositoryRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -319,7 +462,8 @@ struct ScreenshotOCRFeatureTests {
         let fixtureURL = repositoryRoot
             .appendingPathComponent("docs/assets/macos-capture.jpg")
         let source = try #require(CGImageSourceCreateWithURL(fixtureURL as CFURL, nil))
-        return try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        return ScreenshotOCRInput(image: image, source: .file(fixtureURL))
     }
 
     private func waitUntil(
@@ -380,11 +524,38 @@ private enum OCRAsyncTestError: Error {
     case timedOut(String)
 }
 
+private final class OCRTestBundle: NSObject {}
+
+private actor RecordingOCRRecovery: ScreenshotTextRecognizing {
+    enum Outcome: Sendable { case text(String), failure, cancel }
+    private var outcomes: [Outcome]
+    private(set) var calls = 0
+
+    init(outcomes: [Outcome]) { self.outcomes = outcomes }
+
+    func recognizeText(in input: ScreenshotOCRInput) async throws -> String {
+        calls += 1
+        guard !outcomes.isEmpty else {
+            Issue.record("Unexpected isolated OCR attempt")
+            throw ScreenshotTextRecognitionError.recoveryFailed
+        }
+        switch outcomes.removeFirst() {
+        case .text(let text): return text
+        case .failure: throw ScreenshotTextRecognitionError.recoveryFailed
+        case .cancel: throw CancellationError()
+        }
+    }
+}
+
 private actor ScriptedOCRAttemptRunner: ScreenshotOCRAttemptRunning {
     enum Outcome: Sendable {
         case text(String)
         case failure(domain: String, code: Int, message: String)
         case cancellation
+
+        static let readerFailure = Self.failure(
+            domain: "TextRecognition.CRImageReaderError", code: 1, message: "reader failed"
+        )
     }
 
     private var outcomes: [Outcome]

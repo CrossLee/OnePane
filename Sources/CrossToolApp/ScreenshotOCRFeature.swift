@@ -13,14 +13,27 @@ enum ScreenshotTextRecognitionState: Equatable, Sendable {
     case failed(String)
 }
 
+/// Use the already-decoded original in the normal path. Keep its source so a
+/// fresh process can read the same input without rendering or saving a copy.
+struct ScreenshotOCRInput: Sendable {
+    enum Source: Sendable {
+        case file(URL)
+        case data(Data)
+    }
+
+    let image: CGImage
+    let source: Source
+}
+
 protocol ScreenshotTextRecognizing: Sendable {
-    func recognizeText(in image: CGImage) async throws -> String
+    func recognizeText(in input: ScreenshotOCRInput) async throws -> String
 }
 
 enum ScreenshotTextRecognitionError: LocalizedError, Sendable {
     case imageCropFailed
     case imageTooSmall
     case cpuFallbackUnavailable
+    case recoveryFailed
     case attemptsFailed(
         primary: ScreenshotOCRErrorSnapshot,
         fallback: ScreenshotOCRErrorSnapshot
@@ -34,8 +47,8 @@ enum ScreenshotTextRecognitionError: LocalizedError, Sendable {
             return "截图区域太小，无法识别文字"
         case .cpuFallbackUnavailable:
             return "这台 Mac 暂时无法启用文字识别备用模式"
-        case .attemptsFailed(let primary, let fallback):
-            return "Mac 本地文字识别暂时不可用（主路径：\(primary.shortDescription)；备用路径：\(fallback.shortDescription)）。可以重新识别，或退出并重新打开一镜后再试。"
+        case .attemptsFailed, .recoveryFailed:
+            return "Mac 本地文字识别暂时不可用，请稍后重新识别。"
         }
     }
 }
@@ -71,6 +84,15 @@ struct ScreenshotOCRErrorSnapshot: Equatable, Sendable {
     var shortDescription: String {
         guard let first = entries.first else { return "未知错误" }
         return "\(first.domain) \(first.code)"
+    }
+
+    // Both automatic and CPU requests can hit the same broken Vision runtime.
+    // Check underlying errors as Vision can wrap the reader's failure.
+    var indicatesReaderFailure: Bool {
+        entries.contains { entry in
+            (entry.domain == "TextRecognition.CRImageReaderError" && entry.code == 1)
+                || (entry.domain == "com.apple.e5rt" && entry.code == 13)
+        }
     }
 
     var logDescription: String {
@@ -357,10 +379,8 @@ final class ScreenshotOCRExecutionCoordinator: @unchecked Sendable {
     }
 }
 
-/// Runs Apple's Vision OCR locally. If the system's automatic compute path
-/// fails, a fresh request is retried on the CPU while keeping accurate Chinese
-/// recognition. A successful fallback remains sticky until the app restarts,
-/// avoiding repeated calls into a poisoned E5RT/ANE context.
+/// Keep healthy OCR in-process. When automatic and CPU requests share a
+/// failing text reader, retry once with a new, local Vision runtime.
 actor VisionScreenshotTextRecognizer: ScreenshotTextRecognizing {
     static let shared = VisionScreenshotTextRecognizer()
 
@@ -370,19 +390,24 @@ actor VisionScreenshotTextRecognizer: ScreenshotTextRecognizing {
     )
 
     private let runner: any ScreenshotOCRAttemptRunning
+    private let recovery: any ScreenshotTextRecognizing
     private let coordinator: ScreenshotOCRExecutionCoordinator
-    private var usesCPUFallback = false
+    private enum Route { case automatic, cpu, isolated }
+    private var route: Route = .automatic
 
     init(
         runner: any ScreenshotOCRAttemptRunning = VisionScreenshotOCRAttemptRunner(),
+        recovery: any ScreenshotTextRecognizing = ScreenshotOCRWorker(),
         coordinator: ScreenshotOCRExecutionCoordinator = .shared
     ) {
         self.runner = runner
+        self.recovery = recovery
         self.coordinator = coordinator
     }
 
-    func recognizeText(in image: CGImage) async throws -> String {
+    func recognizeText(in input: ScreenshotOCRInput) async throws -> String {
         try Task.checkCancellation()
+        let image = input.image
         guard image.width > 2, image.height > 2 else {
             throw ScreenshotTextRecognitionError.imageTooSmall
         }
@@ -391,39 +416,67 @@ actor VisionScreenshotTextRecognizer: ScreenshotTextRecognizing {
         defer { coordinator.release() }
         try Task.checkCancellation()
 
-        if usesCPUFallback {
-            return try await runner.recognizeText(in: image, mode: .cpuFallback)
+        if route == .isolated {
+            return try await recognizeInFreshProcess(input)
+        }
+
+        var primary: ScreenshotOCRErrorSnapshot?
+        if route == .automatic {
+            do {
+                return try await runner.recognizeText(in: image, mode: .automatic)
+            } catch {
+                try Task.checkCancellation()
+                guard Self.shouldAttemptCPUFallback(after: error) else { throw error }
+                let failure = ScreenshotOCRErrorSnapshot(error: error)
+                primary = failure
+                Self.logger.error(
+                    "Automatic OCR failed for \(image.width, privacy: .public)x\(image.height, privacy: .public): \(failure.shortDescription, privacy: .public), details: \(failure.logDescription, privacy: .private). Retrying on CPU."
+                )
+            }
         }
 
         do {
-            return try await runner.recognizeText(in: image, mode: .automatic)
+            let text = try await runner.recognizeText(in: image, mode: .cpuFallback)
+            try Task.checkCancellation()
+            if route != .cpu {
+                route = .cpu
+                Self.logger.notice("CPU OCR fallback succeeded.")
+            }
+            return text
         } catch {
             try Task.checkCancellation()
-            guard Self.shouldAttemptCPUFallback(after: error) else { throw error }
-
-            let primaryFailure = ScreenshotOCRErrorSnapshot(error: error)
+            if error is CancellationError { throw error }
+            let failure = ScreenshotOCRErrorSnapshot(error: error)
             Self.logger.error(
-                "Automatic OCR failed for \(image.width, privacy: .public)x\(image.height, privacy: .public): \(primaryFailure.shortDescription, privacy: .public), details: \(primaryFailure.logDescription, privacy: .private). Retrying on CPU."
+                "CPU OCR failed: \(failure.shortDescription, privacy: .public), details: \(failure.logDescription, privacy: .private)"
             )
-
-            do {
-                let text = try await runner.recognizeText(in: image, mode: .cpuFallback)
-                usesCPUFallback = true
-                Self.logger.notice(
-                    "CPU OCR fallback succeeded; keeping CPU mode for this app session."
-                )
-                return text
-            } catch {
-                try Task.checkCancellation()
-                let fallbackFailure = ScreenshotOCRErrorSnapshot(error: error)
-                Self.logger.error(
-                    "CPU OCR fallback also failed: \(fallbackFailure.shortDescription, privacy: .public), details: \(fallbackFailure.logDescription, privacy: .private)"
-                )
-                throw ScreenshotTextRecognitionError.attemptsFailed(
-                    primary: primaryFailure,
-                    fallback: fallbackFailure
-                )
+            route = .automatic
+            if primary?.indicatesReaderFailure == true || failure.indicatesReaderFailure {
+                Self.logger.notice("Retrying OCR in a fresh local process.")
+                return try await recognizeInFreshProcess(input)
             }
+            guard let primary else { throw error }
+            throw ScreenshotTextRecognitionError.attemptsFailed(primary: primary, fallback: failure)
+        }
+    }
+
+    private func recognizeInFreshProcess(_ input: ScreenshotOCRInput) async throws -> String {
+        try Task.checkCancellation()
+        do {
+            let text = try await recovery.recognizeText(in: input)
+            try Task.checkCancellation()
+            if route != .isolated {
+                route = .isolated
+                Self.logger.notice("OCR recovered in a fresh local process.")
+            }
+            return text
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            route = .automatic
+            let failure = ScreenshotOCRErrorSnapshot(error: error)
+            Self.logger.error("Isolated OCR failed: \(failure.shortDescription, privacy: .public)")
+            throw ScreenshotTextRecognitionError.recoveryFailed
         }
     }
 
@@ -434,7 +487,7 @@ actor VisionScreenshotTextRecognizer: ScreenshotTextRecognizing {
         }
         switch recognitionError {
         case .imageCropFailed, .imageTooSmall, .cpuFallbackUnavailable,
-             .attemptsFailed:
+             .attemptsFailed, .recoveryFailed:
             return false
         }
     }

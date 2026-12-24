@@ -1001,7 +1001,7 @@ final class QuickFlashViewModel: ObservableObject {
 
     private func runInlineOCR() {
         guard !isBusy else { return }
-        guard let cgImage = loadFullAttachedCGImage() else {
+        guard let input = loadAttachedOCRInput() else {
             inlineOutputTitle = "无法读取图片"
             inlineOutputText = ""
             return
@@ -1012,7 +1012,7 @@ final class QuickFlashViewModel: ObservableObject {
         backgroundTask?.cancel()
         backgroundTask = Task { [weak self] in
             do {
-                let text = try await VisionScreenshotTextRecognizer.shared.recognizeText(in: cgImage)
+                let text = try await VisionScreenshotTextRecognizer.shared.recognizeText(in: input)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard let self else { return }
@@ -1089,14 +1089,16 @@ final class QuickFlashViewModel: ObservableObject {
         return nil
     }
 
-    private func loadFullAttachedCGImage() -> CGImage? {
+    private func loadAttachedOCRInput() -> ScreenshotOCRInput? {
         if let url = attachedImageURL,
-           let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
-            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+           let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return ScreenshotOCRInput(image: image, source: .file(url))
         }
         if let data = attachedImageData,
-           let source = CGImageSourceCreateWithData(data as CFData, nil) {
-            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+           let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return ScreenshotOCRInput(image: image, source: .data(data))
         }
         return nil
     }
